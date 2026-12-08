@@ -9,14 +9,24 @@ import requests
 
 class ImageLoaderThread(QThread):
     loaded = Signal(QPixmap)
+    active = set()
 
     def __init__(self, url):
         super().__init__()
         self.url = url
+        self.active.add(self)
+        self.finished.connect(self._release)
+
+    def _release(self):
+        self.active.discard(self)
+        self.deleteLater()
 
     def run(self):
         try:
             if not self.url:
+                return
+            if os.path.isfile(self.url):
+                self.loaded.emit(QPixmap(self.url))
                 return
             
             # 简单的文件缓存检查 (可选，这里先只做内存加载)
@@ -127,6 +137,12 @@ class DownloadingItemWidget(QWidget):
             self.btn_pause.setEnabled(True)
             if status == 'waiting':
                 self.status_label.setText("等待下载...")
+        elif status == 'error':
+            self.btn_pause.setText('重试')
+            self.btn_pause.setEnabled(True)
+        elif status == 'verifying':
+            self.btn_pause.setText('等待验证')
+            self.btn_pause.setEnabled(False)
             
     def on_pause_clicked(self):
         text = self.btn_pause.text()
@@ -185,13 +201,9 @@ class FinishedItemWidget(QWidget):
             self.icon_label.setPixmap(pixmap)
         
     def on_open_clicked(self):
-        if os.path.exists(self.filepath):
-            folder = os.path.dirname(self.filepath)
+        folder = self.filepath if os.path.isdir(self.filepath) else os.path.dirname(self.filepath)
+        if os.path.isdir(folder):
             self.open_folder_signal.emit(folder)
-        else:
-            # 如果是目录本身
-            if os.path.isdir(self.filepath):
-                self.open_folder_signal.emit(self.filepath)
 
 class DownloadManagerWindow(QWidget):
     # 信号定义
@@ -421,6 +433,7 @@ class DownloadManagerWindow(QWidget):
                 return
 
     def add_finished_item(self, task_id, title, filepath, cover_url=None):
+        self.remove_finished_item(task_id)
         item = QListWidgetItem(self.list_finished)
         widget = FinishedItemWidget(task_id, title, filepath, cover_url=cover_url)
         item.setSizeHint(widget.sizeHint())

@@ -5,7 +5,7 @@ import traceback
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QLineEdit, QPushButton, QProgressBar, 
                              QTextEdit, QLabel, QMessageBox, QComboBox)
-from PySide6.QtCore import QUrl, Qt
+from PySide6.QtCore import QUrl, Qt, QTimer, QLockFile
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import QWebEngineProfile
 import json
@@ -16,9 +16,11 @@ from downloader import FanqieDownloader
 from workers import BatchDownloadWorker, BookInfoWorker, DownloadWorker, RankParserWorker, TitleCorrectionWorker
 from ui_components import CustomWebEngineView, CustomWebEnginePage, ChapterSelectionDialog, BatchOptionsDialog, FAQDialog
 from download_manager import DownloadManager
-from download_ui import DownloadManagerWindow
+from download_ui import DownloadManagerWindow, ImageLoaderThread
 from update_manager import check_update
 from version import VERSION
+from library_store import LibraryStore, data_directory
+from library_ui import LibraryWindow
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -38,11 +40,21 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QTimer
         QTimer.singleShot(1000, lambda: self.check_for_updates())
 
-        self.downloader = FanqieDownloader()
+        library_root = data_directory()
+        library_root.mkdir(parents=True, exist_ok=True)
+        self.library_lock = QLockFile(str(library_root / 'library.lock'))
+        if not self.library_lock.tryLock(0):
+            raise RuntimeError('此书库已经由另一个软件窗口打开，请使用已运行的窗口')
+        self.store = LibraryStore(library_root)
+        self.downloader = FanqieDownloader(store=self.store)
         
         # 初始化下载管理器
         self.download_manager = DownloadManager(self.downloader)
         self.download_window = DownloadManagerWindow()
+        self.library_window = LibraryWindow(self.store, self.download_manager, self)
+        self._closing_library = False
+        self._close_timer = QTimer(self)
+        self._close_timer.timeout.connect(self._finish_close)
         self.setup_manager_connections()
 
         self.current_cookies = {}
@@ -76,6 +88,8 @@ class MainWindow(QMainWindow):
         
         # 加载保存的 Cookies
         self.load_cookies()
+        self.downloader.cookies = self.current_cookies
+        QTimer.singleShot(0, self.download_manager.restore_ui)
         
         # 初始加载
         self.web_view.setUrl(QUrl("https://fanqienovel.com/"))
@@ -97,7 +111,7 @@ class MainWindow(QMainWindow):
         self.download_window.start_all_signal.connect(self.download_manager.start_all)
         self.download_window.pause_all_signal.connect(self.download_manager.pause_all)
         self.download_window.cancel_all_signal.connect(self.download_manager.cancel_all)
-        self.download_window.clear_finished_signal.connect(self.download_window.clear_finished_items)
+        self.download_window.clear_finished_signal.connect(self.clear_finished_records)
         self.download_window.max_concurrent_changed.connect(self.download_manager.set_max_concurrent_tasks)
         
         # Manager -> UI
@@ -105,7 +119,7 @@ class MainWindow(QMainWindow):
         self.download_manager.task_updated.connect(self.on_task_updated)
         self.download_manager.task_status_changed.connect(self.download_window.update_downloading_item_status)
         self.download_manager.task_finished.connect(self.on_task_finished)
-        self.download_manager.task_removed.connect(self.download_window.remove_downloading_item)
+        self.download_manager.task_removed.connect(self.remove_task_widgets)
         self.download_manager.cover_updated.connect(self.download_window.update_downloading_item_cover)
         self.download_manager.verification_needed.connect(self.on_verification_needed)
 
@@ -118,6 +132,7 @@ class MainWindow(QMainWindow):
         self.download_window.update_downloading_item(task_id, current, total, msg, title)
 
     def on_task_added(self, task_id, title, cover_url):
+        cover_url = self.cached_cover(task_id, cover_url)
         widget = self.download_window.add_downloading_item(task_id, title, cover_url=cover_url)
         # 连接单个任务的操作信号
         widget.action_triggered.connect(self.handle_task_action)
@@ -134,6 +149,7 @@ class MainWindow(QMainWindow):
             self.download_manager.cancel_task(task_id)
 
     def on_task_finished(self, task_id, title, filepath, cover_url):
+        cover_url = self.cached_cover(task_id, cover_url)
         # 移除正在下载列表
         self.download_window.remove_downloading_item(task_id)
         # 添加到完成列表
@@ -141,6 +157,20 @@ class MainWindow(QMainWindow):
         # 连接完成项的操作信号
         widget.open_folder_signal.connect(self.open_file_folder)
         widget.delete_signal.connect(self.delete_finished_record)
+        task = self.download_manager.get_task(task_id)
+        if task and task.status_msg and task.status_msg != '已完成':
+            widget.path_label.setText(filepath + '\n' + task.status_msg)
+        if not os.path.exists(filepath):
+            widget.path_label.setText(filepath + '\n导出文件已移动或删除，可在本地书库重新导出')
+
+    def cached_cover(self, task_id, cover_url):
+        task = self.download_manager.get_task(task_id)
+        if task and task.book_id and cover_url:
+            asset = self.store.get_asset(task.book_id, cover_url)
+            path = self.store.asset_path(asset['path']) if asset and asset['path'] else None
+            if path and path.is_file():
+                return str(path)
+        return cover_url
         
         # 弹窗提示
         # QMessageBox.information(self, "下载完成", f"《{title}》下载完成！")
@@ -238,6 +268,15 @@ class MainWindow(QMainWindow):
             self.log(f"无法打开文件夹: {e}")
 
     def delete_finished_record(self, task_id):
+        if self.download_manager.delete_finished_record(task_id):
+            self.download_window.remove_finished_item(task_id)
+
+    def clear_finished_records(self):
+        for task_id in self.download_manager.clear_finished_records():
+            self.download_window.remove_finished_item(task_id)
+
+    def remove_task_widgets(self, task_id):
+        self.download_window.remove_downloading_item(task_id)
         self.download_window.remove_finished_item(task_id)
 
     def load_cookies(self):
@@ -420,6 +459,10 @@ class MainWindow(QMainWindow):
         self.manager_btn.clicked.connect(lambda: self.download_window.show())
         control_layout.addWidget(self.manager_btn)
 
+        self.library_btn = QPushButton('本地书库')
+        self.library_btn.clicked.connect(self.show_library)
+        control_layout.addWidget(self.library_btn)
+
         # Bilibili 链接按钮
         self.bili_btn = QPushButton("B站主页")
         self.bili_btn.setStyleSheet("background-color: #FB7299; color: white; font-weight: bold;")
@@ -501,11 +544,41 @@ class MainWindow(QMainWindow):
         # 保存 cookies
         self.save_cookies()
         
-        # 停止所有下载任务
-        if hasattr(self, 'download_manager'):
+        if not self._closing_library:
+            self._closing_library = True
+            if hasattr(self, 'title_correction_worker'):
+                self.title_correction_worker.requestInterruption()
             self.download_manager.stop_all()
-            
+            self.setEnabled(False)
+            self.download_window.setEnabled(False)
+            self.library_window.setEnabled(False)
+            self.status_label.setText('正在保存书库并等待后台请求结束…')
+            self._close_timer.start(100)
+        if not self._background_idle():
+            event.ignore()
+            return
+        self._close_timer.stop()
+        self.download_window.close()
+        self.library_window.close()
+        self.library_lock.unlock()
         event.accept()
+
+    def _background_idle(self):
+        workers = [getattr(self, name, None) for name in ('info_worker', 'rank_worker', 'title_correction_worker')]
+        return (self.download_manager.is_idle() and self.library_window.is_idle()
+                and not any(worker and worker.isRunning() for worker in workers)
+                and not any(loader.isRunning() for loader in ImageLoaderThread.active))
+
+    def _finish_close(self):
+        if self._background_idle():
+            self.close()
+
+    def show_library(self):
+        self.downloader.cookies = self.current_cookies
+        self.library_window.refresh()
+        self.library_window.show()
+        self.library_window.raise_()
+        self.library_window.activateWindow()
 
     def on_back_custom(self):
         if self.history_index > 0:
@@ -611,6 +684,8 @@ class MainWindow(QMainWindow):
         self.info_worker.start()
 
     def on_book_info_ready(self, book_info):
+        if self._closing_library:
+            return
         self.pending_book_info = book_info
         self.log(f"成功获取书籍信息: {book_info['title']}, 共 {len(book_info['chapters'])} 章")
         
@@ -765,6 +840,8 @@ class MainWindow(QMainWindow):
         self.rank_worker.start()
         
     def on_rank_parsed(self, books):
+        if self._closing_library:
+            return
         self.batch_btn.setEnabled(True)
         
         if not books:
@@ -886,6 +963,23 @@ if __name__ == "__main__":
             pass
 
     app = QApplication(sys.argv)
-    window = MainWindow()
+    app.setApplicationName('FanqieNovelDownloader')
+    app.setOrganizationName('FanqieNovelDownloader')
+    if len(sys.argv) == 3 and sys.argv[1] == '--library-smoke-test':
+        from library_smoke import run_smoke
+        try:
+            run_smoke(sys.argv[2])
+        except Exception:
+            from pathlib import Path
+            report_dir = Path(sys.argv[2])
+            report_dir.mkdir(parents=True, exist_ok=True)
+            (report_dir / 'smoke-error.txt').write_text(traceback.format_exc(), encoding='utf-8')
+            sys.exit(1)
+        sys.exit(0)
+    try:
+        window = MainWindow()
+    except Exception as exc:
+        QMessageBox.critical(None, '启动失败', '无法打开本地书库或启动程序：\n' + str(exc))
+        sys.exit(1)
     window.show()
     sys.exit(app.exec())

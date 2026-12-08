@@ -247,118 +247,90 @@ class BookInfoWorker(QThread):
 
 # 下载工作线程
 class DownloadWorker(QThread):
-    progress_signal = Signal(int, int, str) # 当前, 总数, 标题
-    log_signal = Signal(str)
-    finished_signal = Signal(str) # 文件路径
+    progress_signal = Signal(int, int, str)
+    finished_signal = Signal(str)
     error_signal = Signal(str)
     verification_needed_signal = Signal(str)
+    task_progress = Signal(str, int, int, str)
+    task_result = Signal(str, str)
+    task_error = Signal(str, str)
+    task_verification = Signal(str, str)
+    task_stopped = Signal(str)
 
-    def __init__(self, downloader, book_url, save_dir, fmt, book_info=None, chapter_indices=None, split_files=False, delay=-1, chapter_limit=0):
+    def __init__(self, downloader, book_url, save_dir, fmt, book_info=None,
+                 chapter_indices=None, split_files=False, delay=-1, chapter_limit=0,
+                 store=None, task_id=None):
         super().__init__()
+        import threading
+        from library_store import LibraryStore
         self.downloader = downloader
-        self.book_url = book_url
-        self.save_dir = save_dir
-        self.fmt = fmt
         self.book_info = book_info
-        self.chapter_indices = chapter_indices
-        self.split_files = split_files
-        self.delay = delay
-        self.chapter_limit = chapter_limit
+        self.store = store or downloader.store or LibraryStore()
+        self.task_id = task_id or self.store.create_task('single', dict(
+            book_url=book_url, save_dir=os.path.abspath(save_dir), fmt=fmt,
+            book_info=book_info, chapter_indices=chapter_indices,
+            split_files=split_files, delay=delay, chapter_limit=chapter_limit),
+            (book_info or {}).get('title', book_url or '导出书籍'))
         self.is_paused = False
         self.is_stopped = False
+        self._awake = threading.Event()
+        self._awake.set()
 
     def pause(self):
         self.is_paused = True
-        self.log_signal.emit("下载已暂停")
+        self._awake.clear()
 
     def resume(self):
         self.is_paused = False
-        self.log_signal.emit("下载继续")
+        self._awake.set()
 
     def stop(self):
         self.is_stopped = True
-        self.is_paused = False # 确保我们不会卡在暂停循环中
-        self.log_signal.emit("正在停止下载...")
+        self._awake.set()
 
     def check_control_status(self):
-        if self.is_stopped:
-            raise Exception("用户停止下载")
-        
-        while self.is_paused:
-            time.sleep(0.1)
+        from library_service import DownloadCancelled
+        while True:
             if self.is_stopped:
-                raise Exception("用户停止下载")
-
-    def run(self):
-        try:
-            if not self.book_info:
-                self.log_signal.emit(f"正在获取书籍信息: {self.book_url}")
-                self.book_info = self.downloader.get_book_info(self.book_url)
-            
-            # 重新发送信息以防万一
-            self.log_signal.emit(f"书名: {self.book_info['title']}")
-            self.log_signal.emit(f"作者: {self.book_info['author']}")
-            
-            # 处理章节限制
-            if self.chapter_limit > 0 and not self.chapter_indices:
-                limit = min(self.chapter_limit, len(self.book_info['chapters']))
-                self.chapter_indices = list(range(limit))
-                self.log_signal.emit(f"根据设置，仅下载前 {limit} 章")
-
-            chapters_to_download_count = len(self.chapter_indices) if self.chapter_indices else len(self.book_info['chapters'])
-            self.log_signal.emit(f"计划下载章节数: {chapters_to_download_count}")
-
-            if not self.book_info['chapters']:
-                self.error_signal.emit("未找到章节，请检查页面是否为书籍目录页。")
+                raise DownloadCancelled('任务已停止，已入库章节保留')
+            if self._awake.wait(0.1):
                 return
 
-            def callback(current, total, title):
-                self.progress_signal.emit(current, total, title)
+    def run(self):
+        from library_service import LibraryService, DownloadCancelled
+        def progress(current, total, message):
+            self.progress_signal.emit(current, total, message)
+            self.task_progress.emit(self.task_id, current, total, message)
 
-            def verify_cb(url):
-                self.verification_needed_signal.emit(url)
-                self.pause()
-                self.check_control_status()
+        def verify(url):
+            self.pause()
+            self.store.update_task(self.task_id, status='verifying', message='等待浏览器验证')
+            self.verification_needed_signal.emit(url)
+            self.task_verification.emit(self.task_id, url)
+            self.check_control_status()
 
-            if self.fmt == 'txt':
-                filepath = self.downloader.save_to_txt(
-                    self.book_info, 
-                    self.save_dir, 
-                    callback,
-                    chapter_indices=self.chapter_indices,
-                    split_files=self.split_files,
-                    control_callback=self.check_control_status,
-                    delay=self.delay,
-                    verification_callback=verify_cb
-                )
-            elif self.fmt == 'md':
-                filepath = self.downloader.save_to_md(
-                    self.book_info, 
-                    self.save_dir, 
-                    callback,
-                    chapter_indices=self.chapter_indices,
-                    split_files=self.split_files,
-                    control_callback=self.check_control_status,
-                    delay=self.delay,
-                    verification_callback=verify_cb
-                )
-            else:
-                filepath = self.downloader.save_to_epub(
-                    self.book_info, 
-                    self.save_dir, 
-                    callback,
-                    chapter_indices=self.chapter_indices,
-                    control_callback=self.check_control_status,
-                    delay=self.delay,
-                    verification_callback=verify_cb
-                )
-            
-            self.finished_signal.emit(filepath)
+        try:
+            path = LibraryService(self.store, self.downloader).run(
+                self.task_id, self.check_control_status, progress, verify)
+            self.finished_signal.emit(path)
+            self.task_result.emit(self.task_id, path)
+        except DownloadCancelled:
+            row = self.store.get_task(self.task_id)
+            if row and row['status'] != 'cancelled':
+                self.store.update_task(self.task_id, status='paused', message='任务已暂停')
+            self.task_stopped.emit(self.task_id)
+        except Exception as exc:
+            message = str(exc)
+            try:
+                row = self.store.get_task(self.task_id)
+                if row and row['status'] not in ('cancelled', 'finished'):
+                    self.store.update_task(self.task_id, status='error', message=message)
+            except Exception as storage_error:
+                message += '\n无法保存失败状态：' + str(storage_error)
+            self.error_signal.emit(message)
+            self.task_error.emit(self.task_id, message)
 
-        except Exception as e:
-            self.error_signal.emit(str(e))
 
-# 标题修正工作线程
 class TitleCorrectionWorker(QThread):
     title_updated = Signal(str, str) # task_id, new_title
 
@@ -372,6 +344,8 @@ class TitleCorrectionWorker(QThread):
 
     def run(self):
         for task_id, book_url in self.tasks:
+            if self.isInterruptionRequested():
+                break
             try:
                 # 仅获取 info，不下载
                 book_info = self.downloader.get_book_info(book_url)

@@ -8,12 +8,21 @@ import html
 import random
 from ebooklib import epub
 from abc import ABC, abstractmethod
+from library_store import safe_filename, source_identity
 
 class VerificationError(Exception):
     """当检测到验证码或风控时抛出"""
     pass
 
 # --- 策略模式：格式化器 ---
+
+class ChapterFetchError(Exception):
+    """A failed fetch must never become the chapter's stored text."""
+
+
+class ChapterAccessError(ChapterFetchError):
+    pass
+
 
 class BookFormatter(ABC):
     @abstractmethod
@@ -60,7 +69,7 @@ class TxtFormatter(BookFormatter):
         last_index = -1
         
         if split_files:
-            book_folder = os.path.join(save_dir, book_data['title'])
+            book_folder = os.path.join(save_dir, safe_filename(book_data.get('output_name', book_data['title'])))
             if os.path.exists(book_folder):
                 pattern = re.compile(r'^(\d{3})_')
                 for fname in os.listdir(book_folder):
@@ -103,7 +112,7 @@ class TxtFormatter(BookFormatter):
         
         if split_files:
             # 创建目录
-            book_folder = os.path.join(save_dir, book_data['title'])
+            book_folder = os.path.join(save_dir, safe_filename(book_data.get('output_name', book_data['title'])))
             if not os.path.exists(book_folder):
                 os.makedirs(book_folder)
             context['target_dir'] = book_folder
@@ -120,7 +129,7 @@ class TxtFormatter(BookFormatter):
                     f.write(f"{book_data.get('introduction', '')}\n")
         else:
             # 单文件
-            filename = f"{book_data['title']}.txt"
+            filename = safe_filename(book_data.get('output_name', book_data['title'])) + '.txt'
             filepath = os.path.join(save_dir, filename)
             mode = 'a' if append_mode else 'w'
             f = open(filepath, mode, encoding='utf-8')
@@ -157,7 +166,7 @@ class TxtFormatter(BookFormatter):
 
         if context['split_files']:
             # 分文件
-            safe_title = re.sub(r'[\\/*?:"<>|]', "", chapter_data['title'])
+            safe_title = safe_filename(chapter_data['title'])
             filename = f"{index+1:03d}_{safe_title}.txt"
             filepath = os.path.join(context['target_dir'], filename)
             
@@ -181,7 +190,7 @@ class MdFormatter(BookFormatter):
     def detect_existing_progress(self, book_data, save_dir, split_files):
         last_index = -1
         if split_files:
-            book_folder = os.path.join(save_dir, book_data['title'])
+            book_folder = os.path.join(save_dir, safe_filename(book_data.get('output_name', book_data['title'])))
             if os.path.exists(book_folder):
                 pattern = re.compile(r'^(\d{3})_')
                 for fname in os.listdir(book_folder):
@@ -222,7 +231,7 @@ class MdFormatter(BookFormatter):
         }
         
         if split_files:
-            book_folder = os.path.join(save_dir, book_data['title'])
+            book_folder = os.path.join(save_dir, safe_filename(book_data.get('output_name', book_data['title'])))
             if not os.path.exists(book_folder):
                 os.makedirs(book_folder)
             context['target_dir'] = book_folder
@@ -237,7 +246,7 @@ class MdFormatter(BookFormatter):
                     f.write("## 简介\n\n")
                     f.write(f"{book_data.get('introduction', '')}\n")
         else:
-            filename = f"{book_data['title']}.md"
+            filename = safe_filename(book_data.get('output_name', book_data['title'])) + '.md'
             filepath = os.path.join(save_dir, filename)
             mode = 'a' if append_mode else 'w'
             f = open(filepath, mode, encoding='utf-8')
@@ -273,7 +282,7 @@ class MdFormatter(BookFormatter):
              text_content = "\n\n".join(lines)
 
         if context['split_files']:
-            safe_title = re.sub(r'[\\/*?:"<>|]', "", chapter_data['title'])
+            safe_title = safe_filename(chapter_data['title'])
             filename = f"{index+1:03d}_{safe_title}.md"
             filepath = os.path.join(context['target_dir'], filename)
             
@@ -426,7 +435,7 @@ class EpubFormatter(BookFormatter):
             except Exception as e:
                 print(f"设置封面失败: {e}")
 
-        book.set_identifier(f'fanqie-{int(time.time())}')
+        book.set_identifier('fanqie-library-' + book_data.get('id', str(int(time.time()))))
         book.set_title(book_data['title'])
         book.set_language('zh')
         book.add_author(book_data['author'])
@@ -460,7 +469,7 @@ class EpubFormatter(BookFormatter):
             'spine': spine,
             'toc': toc,
             'save_dir': save_dir,
-            'title': book_data['title'],
+            'title': safe_filename(book_data.get('output_name', book_data['title'])),
             'css': nav_css
         }
 
@@ -562,7 +571,8 @@ class EpubFormatter(BookFormatter):
 # --- 主下载器类 ---
 
 class FanqieDownloader:
-    def __init__(self, cookies=None):
+    def __init__(self, cookies=None, store=None):
+        self.store = store
         self.headers = {}
         
         # 生成高熵随机 User-Agent
@@ -605,11 +615,11 @@ class FanqieDownloader:
             '体', '做', '经', 'K', '走', '如', '孩', 'c', 'G', '给', '使', '物', '?', '最', '笑', '部', '?', '员', '等',
             '受', 'k', '行', '一', '条', '果', '动', '光', '门', '头', '见', '往', '自', '解', '成', '处', '天', '能',
             '于', '名', '其', '发', '总', '母', '的', '死', '手', '入', '路', '进', '心', '来', 'h', '时', '力', '多',
-            '开', '己', '许', 'd', '至', '由', '很', '界', 'n', '小', '与', 'Z', '想', '代', '么', '分', '生', '口',
+            '开', '已', '许', 'd', '至', '由', '很', '界', 'n', '小', '与', 'Z', '想', '代', '么', '分', '生', '口',
             '再', '妈', '望', '次', '西', '风', '种', '带', 'J', '?', '实', '情', '才', '这', '?', 'E', '我', '神', '格',
             '长', '觉', '间', '年', '眼', '无', '不', '亲', '关', '结', '0', '友', '信', '下', '却', '重', '己', '老',
             '2', '音', '字', 'm', '呢', '明', '之', '前', '高', 'P', 'B', '目', '太', 'e', '9', '起', '稜', '她', '也',
-            'W', '用', '方', '子', '英', '每', '理', '便', '西', '数', '期', '中', 'C', '外', '样', 'a', '海', '们', '任'
+            'W', '用', '方', '子', '英', '每', '理', '便', '四', '数', '期', '中', 'C', '外', '样', 'a', '海', '们', '任'
         ]
 
     def _generate_random_ua(self):
@@ -718,7 +728,7 @@ class FanqieDownloader:
             headers = self.headers.copy()
             headers['Referer'] = 'https://fanqienovel.com/'
             
-            response = requests.get(url, headers=headers, cookies=self.cookies, timeout=30)
+            response = requests.get(url, headers=headers, cookies=self.cookies, timeout=(5, 20))
             response.raise_for_status()
             return response.content
         except Exception as e:
@@ -730,7 +740,7 @@ class FanqieDownloader:
         获取书籍信息和章节列表。
         """
         try:
-            response = requests.get(url, headers=self.headers, cookies=self.cookies)
+            response = requests.get(url, headers=self.headers, cookies=self.cookies, timeout=(5, 20))
             response.encoding = 'utf-8'
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'lxml')
@@ -754,6 +764,7 @@ class FanqieDownloader:
             chapters = []
             # 选择器可能会变化，尝试常见的选择器
             chapter_items = soup.select('.chapter-item a') or soup.select('.chapter-list a')
+            seen_chapters = set()
             
             for item in chapter_items:
                 chapter_title = item.get_text(strip=True)
@@ -761,12 +772,17 @@ class FanqieDownloader:
                 if chapter_href:
                     if not chapter_href.startswith('http'):
                         chapter_href = 'https://fanqienovel.com' + chapter_href
+                    chapter_href = source_identity(chapter_href)
+                    if chapter_href in seen_chapters:
+                        continue
+                    seen_chapters.add(chapter_href)
                     chapters.append({
-                        'title': chapter_title,
+                        'title': self.decode_text(chapter_title),
                         'url': chapter_href
                     })
             
             return {
+                'source_url': url,
                 'title': title,
                 'author': author,
                 'introduction': introduction,
@@ -849,7 +865,7 @@ class FanqieDownloader:
         返回: list of dict {'type': 'text'|'image', 'data': str}
         """
         try:
-            response = requests.get(url, headers=self.headers, cookies=self.cookies)
+            response = requests.get(url, headers=self.headers, cookies=self.cookies, timeout=(5, 20))
             response.encoding = 'utf-8'
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'lxml')
@@ -867,14 +883,17 @@ class FanqieDownloader:
                     raise VerificationError("检测到验证码或风控页面")
                 
                 # 如果只是 VIP 锁定，通常会有特定的提示，这里简单处理
-                return [{"type": "text", "data": "未找到内容或内容被锁定（VIP章节）。"}]
+                raise ChapterAccessError("未找到内容或内容被锁定（VIP章节），请检查登录权限")
 
             # 提取内容（文本和图片）
-            return self._extract_content_recursively(content_div)
-        except VerificationError:
+            blocks = self._extract_content_recursively(content_div)
+            if not blocks:
+                raise ChapterFetchError("章节内容为空")
+            return blocks
+        except (VerificationError, ChapterFetchError):
             raise
         except Exception as e:
-            return [{"type": "text", "data": f"获取章节出错: {str(e)}"}]
+            raise ChapterFetchError(f"获取章节出错: {str(e)}") from e
 
     def _extract_content_recursively(self, element):
         """
@@ -940,7 +959,7 @@ class FanqieDownloader:
         """
         try:
             url = "https://fanqienovel.com/rank"
-            response = requests.get(url, headers=self.headers, cookies=self.cookies)
+            response = requests.get(url, headers=self.headers, cookies=self.cookies, timeout=(5, 20))
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'lxml')
             
@@ -1100,7 +1119,7 @@ class FanqieDownloader:
         注意：这里的标题可能会被混淆，所以使用 get_book_info 获取干净的标题。
         """
         try:
-            response = requests.get(category_url, headers=self.headers, cookies=self.cookies)
+            response = requests.get(category_url, headers=self.headers, cookies=self.cookies, timeout=(5, 20))
             response.encoding = 'utf-8' # 强制使用 UTF-8，防止中文乱码
             response.raise_for_status()
             return self.parse_rank_books(response.text)
@@ -1115,107 +1134,27 @@ class FanqieDownloader:
             time.sleep(delay)
 
     def save_book(self, book_data, save_dir, formatter, chapter_indices=None, split_files=False, control_callback=None, delay=-1, progress_callback=None, max_chapters=0, verification_callback=None):
-        """
-        通用的书籍保存方法，使用策略模式。
-        max_chapters: 限制下载的章节数量（0表示不限制）。
-                      如果是新下载，则下载前N章。
-                      如果是增量更新，则下载接下来的N章。
-        """
-        # 0. 自动增量检测
-        # 仅当 chapter_indices 为 None (全本下载) 时才启用增量检测
-        # 如果用户手动选择了章节范围，则完全遵从用户选择
-        append_mode = False
-        if chapter_indices is None:
-            last_index = formatter.detect_existing_progress(book_data, save_dir, split_files)
-            if last_index >= 0:
-                start_idx = last_index + 1
-                if start_idx < len(book_data['chapters']):
-                     # 有新章节，自动生成新的 indices
-                     end_idx = len(book_data['chapters'])
-                     
-                     # 应用 max_chapters 限制
-                     if max_chapters > 0:
-                         limit_end = start_idx + max_chapters
-                         if limit_end < end_idx:
-                             end_idx = limit_end
-                             
-                     chapter_indices = list(range(start_idx, end_idx))
-                     append_mode = True
-                     
-                     msg = f"检测到本地进度 (已下载至第 {last_index+1} 章)，将从第 {start_idx+1} 章开始续传"
-                     if max_chapters > 0:
-                         msg += f" (限制更新 {max_chapters} 章)"
-                     msg += "..."
-                     
-                     if progress_callback:
-                         progress_callback(0, 0, msg)
-                else:
-                    # 已经全部下载
-                    if progress_callback:
-                        progress_callback(0, 0, f"书籍已是最新 (共 {len(book_data['chapters'])} 章)，跳过下载。")
-                    return formatter.get_final_path(save_dir, book_data, split_files)
-
-        chapters_to_download = []
-        
-        # 确保 chapter_indices 有值
-        if chapter_indices is None:
-            end_idx = len(book_data['chapters'])
-            # 如果是全新下载且有限制
-            if max_chapters > 0:
-                end_idx = min(max_chapters, end_idx)
-            chapter_indices = list(range(end_idx))
-
-        # 过滤有效索引
-        valid_indices = [idx for idx in chapter_indices if 0 <= idx < len(book_data['chapters'])]
-        
-        total_chapters = len(valid_indices)
-        
-        # 1. 初始化
-        context = formatter.initialize(book_data, save_dir, split_files, append_mode, downloader=self)
-        
+        """Compatibility entry point: durable download followed by offline export."""
+        from library_store import LibraryStore
+        from library_service import LibraryService, DownloadCancelled
+        if self.store is None:
+            self.store = LibraryStore()
+        fmt = {TxtFormatter: 'txt', MdFormatter: 'md', EpubFormatter: 'epub'}[type(formatter)]
+        options = dict(book_url=book_data.get('source_url'), book_info=book_data,
+                       save_dir=os.path.abspath(save_dir), fmt=fmt, chapter_indices=chapter_indices,
+                       split_files=split_files, delay=delay, chapter_limit=max_chapters)
+        if not options['book_url']:
+            raise ValueError('书籍数据缺少 source_url，请通过 get_book_info 获取书籍信息')
+        task_id = self.store.create_task('single', options, book_data['title'])
+        self.store.update_task(task_id, status='running')
         try:
-            # 2. 循环下载
-            for i, real_idx in enumerate(valid_indices):
-                chapter = book_data['chapters'][real_idx]
-                
-                if control_callback:
-                    control_callback()
-
-                if progress_callback:
-                    progress_callback(i + 1, total_chapters, chapter['title'])
-                
-                content = None
-                while True:
-                    try:
-                        content = self.get_chapter_content(chapter['url'])
-                        break
-                    except VerificationError:
-                        if verification_callback:
-                            # 调用验证回调，通常这会暂停程序直到用户解决验证码
-                            verification_callback(chapter['url'])
-                            # 回调返回后（用户点击继续），继续循环重试
-                            continue
-                        else:
-                            raise
-
-                # 3. 写入章节
-                # 注意：传递真实的章节索引 real_idx，确保文件名序号正确 (e.g. 051_xxx.txt)
-                formatter.write_chapter(context, chapter, content, real_idx)
-                
-                # 4. 休眠
-                self._sleep(delay)
-            
-            # 5. 完成
-            return formatter.finalize(context)
-            
-        except Exception as e:
-            # 这里可以添加清理逻辑，例如关闭文件句柄
-            if isinstance(context, dict) and 'file_handle' in context:
-                try:
-                    context['file_handle'].close()
-                except:
-                    pass
-            raise e
+            return LibraryService(self.store, self).run(
+                task_id, control_callback or (lambda: None),
+                progress_callback or (lambda *args: None), verification_callback)
+        except Exception as exc:
+            self.store.update_task(task_id, status='paused' if isinstance(exc, DownloadCancelled) else 'error',
+                                   message=str(exc))
+            raise
 
     def save_to_txt(self, book_data, save_dir, progress_callback=None, chapter_indices=None, split_files=False, control_callback=None, delay=-1, max_chapters=0, verification_callback=None):
         return self.save_book(book_data, save_dir, TxtFormatter(), chapter_indices, split_files, control_callback, delay, progress_callback, max_chapters, verification_callback)

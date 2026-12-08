@@ -30,6 +30,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
+          pip install pytest
+
+      - name: Test persistent library
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
+        run: python -m pytest tests -q
 
       - name: Verify imports
         run: |
@@ -61,6 +68,17 @@ jobs:
             echo "ERROR: Build output not found!"
             exit 1
           fi
+
+      - name: Offline packaged library smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          if [ -f "dist/FanqieNovelDownloader.app/Contents/MacOS/FanqieNovelDownloader" ]; then
+            dist/FanqieNovelDownloader.app/Contents/MacOS/FanqieNovelDownloader --library-smoke-test "$RUNNER_TEMP/library-smoke"
+          else
+            dist/FanqieNovelDownloader/FanqieNovelDownloader --library-smoke-test "$RUNNER_TEMP/library-smoke"
+          fi
+          cat "$RUNNER_TEMP/library-smoke/smoke-result.json"
 
       - name: Package as zip for distribution
         run: |

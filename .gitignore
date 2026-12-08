@@ -32,6 +32,9 @@ update_temp.zip
 
 # Virtual Environments
 venv/
+.venv/
+.pytest_cache/
+library.sqlite3*
 env/
 .env
 
